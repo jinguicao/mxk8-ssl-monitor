@@ -1,34 +1,9 @@
-# MXK8 SSL/TLS Certificate Monitor
+# MXK8 SSL 证书监控 V4.1
 
-Checks the live HTTPS certificate for all 19 configured domains once per day.
+默认按北京时间 10:00 和 15:00 检查 19 个网站。超过预警阈值且校验成功为正常。到期、临期、证书链及主机名异常均纳入报告。定时任务实际执行时间可能延迟。
 
-## Alert behavior
-- Expires in 7 days or less: email every day.
-- Expired: email every day.
-- DNS, TCP/443, TLS handshake, certificate retrieval, or CA/hostname verification failure: email every day.
-- All healthy with more than 7 days remaining: no email.
-- All alert domains are combined into one email to `tim@mxk8.com`.
-- Manual workflow runs can optionally send a separate SMTP test email.
+保留现有 SMTP_HOST、SMTP_PORT、SMTP_USER、SMTP_PASSWORD、SMTP_FROM 仓库 Secrets。ALERT_EMAIL_TO 使用仓库 Secret 配置，支持 1 至 50 个邮箱，换行、逗号或分号分隔，去重后逐个发送。未设置时沿用此前的默认收件人。不要把收件人清单或密码提交到仓库。
 
-## Install
-1. Create a **private** GitHub repository, e.g. `mxk8-ssl-monitor`.
-2. Upload the contents of this ZIP to the repository root. Preserve `.github/workflows/ssl-monitor.yml`.
-3. Open **Settings -> Secrets and variables -> Actions -> New repository secret**.
-4. Add these repository secrets:
-   - `SMTP_HOST`: your mail provider's SMTP server
-   - `SMTP_PORT`: `587` (STARTTLS) or `465` (implicit SSL)
-   - `SMTP_USER`: SMTP login username
-   - `SMTP_PASSWORD`: SMTP password or provider-issued app password
-   - `SMTP_FROM`: verified sender address (optional; defaults to `SMTP_USER`)
-5. Open **Actions -> MXK8 SSL Certificate Monitor -> Run workflow**. Set `send_test_email` to `true` for the first run to test delivery to `tim@mxk8.com`.
-6. Confirm the run completes and the test message arrives. Then run it again with `send_test_email` set to `false` (or leave it false for normal monitoring).
+Actions 手动运行时，check 只检查，report 检查并发送完整报告，test 只发测试邮件。SMTP 接受不代表最终送达。投递部分失败会标记工作流失败，请先检查计数再决定是否重试。
 
-## Schedule
-Daily at 16:15 UTC. This is 08:15 Pacific Standard Time or 09:15 Pacific Daylight Time. GitHub cron uses UTC here, so local time shifts by one hour with daylight saving time. Scheduled workflows run from the default branch; keep the workflow file on that branch.
-
-## Important notes
-- SMTP credentials are not included. Add them as GitHub repository secrets; never commit them to the repository.
-- The monitor sends no email when all certificates are healthy and more than 7 days remain.
-- If SMTP configuration or delivery fails, the workflow fails and the error is visible in GitHub Actions logs. Configure GitHub repository notifications as a secondary alert for workflow failures.
-- A connection failure is reported as a detection failure; it is not automatically treated as proof that the certificate is expired.
-- GitHub scheduled runs can be delayed during platform load.
+可使用仓库变量 SSL_CONFIG 配置 JSON，例如 {"days":7,"notify":"issues"}，notify 可选 all 或 issues，domains 为可选的域名数组。SSL_TIMES 可选 10、15 或 both。未配置时每次定时检查都发报告。工作流上传 ssl-report.json，保留 30 天。公开仓库的构建产物可能被他人下载，只监控可公开的域名。报告不包含收件地址或 SMTP 凭据。

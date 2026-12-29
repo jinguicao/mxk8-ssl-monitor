@@ -1,36 +1,52 @@
 name: MXK8 SSL Certificate Monitor
-
 on:
   schedule:
-    # 北京时间每天10:00和15:00
-    - cron: "0 2,7 * * *"
-
+    - cron: "0 2 * * *"
+    - cron: "0 7 * * *"
   workflow_dispatch:
-
+    inputs:
+      mode:
+        description: "check 仅检测 / report 发送报告 / test 测试邮件"
+        type: choice
+        required: true
+        default: check
+        options: [check, report, test]
 permissions:
   contents: read
-
+concurrency:
+  group: ssl-monitor
+  cancel-in-progress: false
 jobs:
   ssl-monitor:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.schedule == '0 2 * * *' && vars.SSL_TIMES != '15') ||
+       (github.event.schedule == '0 7 * * *' && vars.SSL_TIMES != '10'))
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-
+    timeout-minutes: 15
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v5
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - uses: actions/checkout@v5
         with:
-          python-version: "3.12"
-
-      - name: Check certificates and send report
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check certificates and optionally send email
         env:
+          MODE: ${{ inputs.mode || 'scheduled' }}
+          MONITOR_CONFIG: ${{ vars.SSL_CONFIG }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           SMTP_FROM: ${{ secrets.SMTP_FROM }}
-          ALERT_EMAIL_TO: tim@mxk8.com
-
+          ALERT_EMAIL_TO: ${{ secrets.ALERT_EMAIL_TO || 'tim@mxk8.com' }}
         run: python monitor.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ssl-report
+          path: ssl-report.json
+          if-no-files-found: error
+          retention-days: 30

@@ -7,7 +7,9 @@ import sys
 import html
 import math
 from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
+from datetime import timedelta
+import json, re
+from concurrent.futures import ThreadPoolExecutor
 from email.message import EmailMessage
 from email.utils import formatdate
 
@@ -24,7 +26,7 @@ DOMAINS = [
 RECIPIENT = os.getenv("ALERT_EMAIL_TO", "tim@mxk8.com")
 ALERT_DAYS = 7
 TIMEOUT = 12
-BEIJING = ZoneInfo("Asia/Shanghai")
+BEIJING = timezone(timedelta(hours=8))
 
 
 def get_certificate(host):
@@ -40,7 +42,7 @@ def get_certificate(host):
     p = subprocess.run(
         ["openssl", "x509", "-inform", "DER", "-noout",
          "-enddate", "-issuer"],
-        input=der, capture_output=True, check=True
+        input=der, capture_output=True, check=True, timeout=12
     )
 
     fields = {}
@@ -83,6 +85,7 @@ def check_domain(host, now):
 
         if seconds <= 0:
             item["expired"] = True
+            item["days"] = math.floor(seconds / 86400)
             return item
 
         item["days"] = math.ceil(seconds / 86400)
@@ -104,278 +107,113 @@ def check_domain(host, now):
     return item
 
 
-def build_email(results, now):
-    # 只显示成功获取且尚未过期的证书
-    valid = [
-        x for x in results
-        if x["expiry"] and not x["expired"]
-    ]
-    valid.sort(key=lambda x: x["expiry"])
 
-    # 已过期证书不展示
-    failures = [
-        x for x in results
-        if not x["expired"] and x["errors"]
-    ]
-
-    soon_count = sum(x["soon"] for x in valid)
-    local_time = now.astimezone(BEIJING)
-    time_text = local_time.strftime("%Y-%m-%d %H:%M:%S 北京时间")
-
-    def cert_rows():
-        out = []
-
-        for x in valid:
-            exp = x["expiry"].astimezone(BEIJING).strftime(
-                "%Y-%m-%d %H:%M:%S"
-            )
-
-            if x["soon"]:
-                status = "7天内到期"
-                fg = "#9a6700"
-                bg = "#fff4e5"
-            elif x["errors"]:
-                status = "验证异常"
-                fg = "#b42318"
-                bg = "#fff0ee"
-            else:
-                status = "正常"
-                fg = "#067647"
-                bg = "#ecfdf3"
-
-            out.append(f"""
-            <tr>
-              <td style="padding:12px;border-bottom:1px solid #e8edf3;font-weight:600;">
-                {html.escape(x['host'])}
-              </td>
-              <td style="padding:12px;border-bottom:1px solid #e8edf3;">
-                {exp}
-              </td>
-              <td style="padding:12px;border-bottom:1px solid #e8edf3;">
-                {x['days']}天
-              </td>
-              <td style="padding:12px;border-bottom:1px solid #e8edf3;">
-                <span style="padding:4px 8px;border-radius:5px;background:{bg};color:{fg};">
-                  {status}
-                </span>
-              </td>
-            </tr>
-            """)
-
-        return "".join(out)
-
-    def failure_rows():
-        return "".join(
-            f"""<tr>
-              <td style="padding:12px;border-bottom:1px solid #e8edf3;font-weight:600;">
-                {html.escape(x['host'])}
-              </td>
-              <td style="padding:12px;border-bottom:1px solid #e8edf3;color:#b42318;">
-                {html.escape('；'.join(x['errors']))}
-              </td>
-            </tr>"""
-            for x in failures
-        )
-
-    if valid:
-        valid_section = f"""
-        <h2 style="font-size:17px;color:#182230;margin:26px 0 8px;">
-          未过期证书列表（{len(valid)}）
-        </h2>
-        <p style="font-size:13px;color:#667085;">
-          展示所有成功获取且尚未过期的证书，按到期时间排序。
-          7天内到期的证书会特别标记。
-        </p>
-        <table width="100%" cellpadding="0" cellspacing="0"
-               style="border-collapse:collapse;font-size:13px;border:1px solid #e8edf3;">
-          <thead>
-            <tr style="background:#f7f9fc;text-align:left;">
-              <th style="padding:11px;">域名</th>
-              <th style="padding:11px;">过期时间（北京时间）</th>
-              <th style="padding:11px;">剩余天数</th>
-              <th style="padding:11px;">状态</th>
-            </tr>
-          </thead>
-          <tbody>{cert_rows()}</tbody>
-        </table>
-        """
-    else:
-        valid_section = """
-        <p style="padding:14px;background:#f7f9fc;border-radius:8px;color:#667085;">
-          本次没有检测到可展示的未过期证书。
-        </p>
-        """
-
-    failure_section = ""
-
-    if failures:
-        failure_section = f"""
-        <h2 style="font-size:17px;color:#b42318;margin:26px 0 8px;">
-          检测异常（{len(failures)}）
-        </h2>
-        <p style="font-size:13px;color:#667085;">
-          以下域名无法获取证书，或证书链/主机名验证失败。
-        </p>
-        <table width="100%" cellpadding="0" cellspacing="0"
-               style="border-collapse:collapse;font-size:13px;border:1px solid #e8edf3;">
-          <thead>
-            <tr style="background:#fff5f4;text-align:left;">
-              <th style="padding:11px;">域名</th>
-              <th style="padding:11px;">错误原因</th>
-            </tr>
-          </thead>
-          <tbody>{failure_rows()}</tbody>
-        </table>
-        """
-
-    subject = (
-        f"[MXK8 SSL监控] 未过期证书{len(valid)}个"
-        f"/7天内到期{soon_count}个/检测异常{len(failures)}个"
-    )
-
-    body = f"""<!doctype html>
-<html>
-<body style="margin:0;padding:24px 12px;background:#f3f5f8;
-font-family:Arial,'Microsoft YaHei',sans-serif;">
-
-<div style="max-width:820px;margin:auto;background:#fff;
-border:1px solid #e7ebf0;border-radius:13px;overflow:hidden;">
-
-<header style="padding:24px 28px;background:#17365b;color:#fff;">
-<div style="font-size:11px;letter-spacing:1.2px;color:#c8d8ea;">
-MXK8 · INFRASTRUCTURE MONITORING
-</div>
-<h1 style="margin:9px 0 4px;font-size:23px;">
-SSL证书监控报告
-</h1>
-<div style="font-size:12px;color:#d8e4f0;">
-DAILY CERTIFICATE STATUS · 19 DOMAINS
-</div>
-</header>
-
-<main style="padding:24px 28px;">
-
-<p style="font-size:14px;color:#344054;">
-本次已完成19个域名的HTTPS证书检查，
-以下列出全部未过期证书及其过期时间。
-</p>
-
-<div style="padding:13px 15px;background:#f7f9fc;
-border-radius:8px;color:#475467;font-size:12px;line-height:1.9;">
-检查时间：{time_text}<br>
-监控域名：{len(DOMAINS)}个<br>
-未过期证书：{len(valid)}个<br>
-7天内到期：{soon_count}个<br>
-检测异常：{len(failures)}个
-</div>
-
-{valid_section}
-{failure_section}
-
-<footer style="margin-top:27px;padding-top:16px;
-border-top:1px solid #e8edf3;color:#667085;
-font-size:11px;line-height:1.8;">
-本邮件由MXK8 SSL自动监控程序发送。<br>
-证书过期时间以本次连接从服务器获取的证书为准。
-已过期证书不在本报告中展示。
-</footer>
-
-</main>
-</div>
-</body>
-</html>"""
-
-    plain = [
-        "MXK8 SSL证书监控报告",
-        f"检查时间：{time_text}",
-        f"未过期证书：{len(valid)}个",
-        f"7天内到期：{soon_count}个",
-        f"检测异常：{len(failures)}个",
-        "",
-        "未过期证书列表：",
-    ]
-
-    for x in valid:
-        exp = x["expiry"].astimezone(BEIJING).strftime(
-            "%Y-%m-%d %H:%M:%S"
-        )
-        status = (
-            "7天内到期" if x["soon"]
-            else ("验证异常" if x["errors"] else "正常")
-        )
-        plain.append(
-            f"- {x['host']} | 过期时间：{exp} 北京时间 | "
-            f"剩余：{x['days']}天 | 状态：{status}"
-        )
-
-    if failures:
-        plain.extend(["", "检测异常："])
-        for x in failures:
-            plain.append(
-                f"- {x['host']} | {'；'.join(x['errors'])}"
-            )
-
-    return subject, "\n".join(plain), body
+def recipients(raw):
+    out = {}
+    for addr in re.split(r'[,;，；\s]+', raw.strip()):
+        if not addr:
+            continue
+        if len(addr) > 254 or '..' in addr or not re.fullmatch(
+                r"[a-zA-Z0-9_+%-]+(?:\.[a-zA-Z0-9_+%-]+)*@(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}", addr):
+            raise ValueError('Invalid recipient')
+        out.setdefault(addr.lower(), addr)
+    if not 1 <= len(out) <= 50:
+        raise ValueError('Expected 1-50 recipients')
+    return list(out.values())
 
 
-def send_email(results, now):
+def status(item):
+    if item["expired"]:
+        return "已过期"
+    if item["errors"]:
+        return "检测异常"
+    return "即将到期" if item["soon"] else "正常"
+
+
+def build_email(results, now, test=False):
+    stamp = now.astimezone(BEIJING).strftime('%Y-%m-%d %H:%M 北京时间')
+    if test:
+        return "MXK8 · SMTP 测试", "这是一封测试邮件。"+stamp, "<p>邮件通道测试 · "+stamp+"</p>"
+    issues = sum(status(x) != '正常' for x in results)
+    subject = f"MXK8 SSL 证书报告 · {issues} 项需关注 / 共 {len(results)} 项"
+    lines = [subject, stamp, f"预警阈值 {ALERT_DAYS} 天"]
+    rows = []
+    for r in sorted(results, key=lambda x: (status(x)=='正常',x['days'] if x['days'] is not None else -999999)):
+        expiry = r['expiry'].astimezone(BEIJING).strftime('%Y-%m-%d %H:%M') if r['expiry'] else '—'
+        cells = [r['host'], status(r), expiry, str(r['days']) if r['days'] is not None else '—', '；'.join(r['errors'])]
+        lines.append(' | '.join(cells))
+        rows.append('<tr>'+''.join('<td style="padding:9px;border-bottom:1px solid #ddd">'+html.escape(x)+'</td>' for x in cells)+'</tr>')
+    body = f'<h2 style="color:#00675b">{subject}</h2><p>{stamp} · 提前 {ALERT_DAYS} 天预警</p>'
+    body += '<table><tr><th>域名</th><th>状态</th><th>到期时间（北京）</th><th>剩余天</th><th>异常</th></tr>'+''.join(rows)+'</table>'
+    return subject, '\n'.join(lines), body
+
+
+def send_one(addr, content):
     host = os.environ["SMTP_HOST"]
-    port = int(os.getenv("SMTP_PORT", "465"))
+    port = int(os.getenv("SMTP_PORT") or "465")
     user = os.environ["SMTP_USER"]
-    password = os.environ["SMTP_PASSWORD"]
-    sender = os.getenv("SMTP_FROM") or user
-
-    subject, plain, body = build_email(results, now)
-
     msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = sender
-    msg["To"] = RECIPIENT
+    msg["From"] = os.getenv("SMTP_FROM") or user
+    msg["To"] = addr
     msg["Date"] = formatdate(localtime=True)
-    msg.set_content(plain)
-    msg.add_alternative(body, subtype="html")
+    msg["Subject"] = content[0]
+    msg.set_content(content[1])
+    msg.add_alternative(content[2], subtype="html")
+    context = ssl.create_default_context()
+    client = smtplib.SMTP_SSL(host, port, timeout=20, context=context) if port == 465 else smtplib.SMTP(host, port, timeout=20)
+    with client as server:
+        if port != 465:
+            server.starttls(context=context)
+        server.login(user, os.environ["SMTP_PASSWORD"])
+        if server.send_message(msg, to_addrs=[addr]):
+            raise RuntimeError("SMTP rejected recipient")
 
-    if port == 465:
-        with smtplib.SMTP_SSL(host, port, timeout=20) as server:
-            server.login(user, password)
-            server.send_message(msg)
-    else:
-        with smtplib.SMTP(host, port, timeout=20) as server:
-            server.ehlo()
-            server.starttls(context=ssl.create_default_context())
-            server.ehlo()
-            server.login(user, password)
-            server.send_message(msg)
+
+def deliver(addresses, content):
+    def send(address):
+        try:
+            send_one(address, content)
+            return True
+        except Exception:
+            return False
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        accepted = sum(pool.map(send, addresses))
+    return dict(accepted=accepted, failed=len(addresses)-accepted)
 
 
 def main():
+    global ALERT_DAYS
     now = datetime.now(timezone.utc)
-    results = [check_domain(host, now) for host in DOMAINS]
+    cfg = json.loads(os.getenv("MONITOR_CONFIG") or '{}')
+    ALERT_DAYS = int(cfg.get('days',7))
+    mode = os.getenv('MODE') or 'scheduled'
+    hosts = cfg.get('domains', DOMAINS)
+    if not isinstance(hosts,list) or not 1 <= len(hosts) <= 100 or not 1 <= ALERT_DAYS <= 90:
+        raise ValueError("Invalid settings")
+    for host in hosts:
+        if len(host)>253 or not re.fullmatch(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}', host):
+            raise ValueError("Invalid host")
+    if mode not in ('scheduled','check','report','test'):
+        raise ValueError("Invalid mode")
+    results = []
+    if mode != 'test':
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(lambda host: check_domain(host, now), hosts))
+    data = dict(version='4.1',at=now.isoformat(),mode=mode,days=ALERT_DAYS,results=results,mail={'state':'skipped'})
+    should_send = mode in ('report','test') or (mode=='scheduled' and (
+        cfg.get('notify','all')=='all' or any(status(r)!='正常' for r in results)))
+    if should_send:
+        try:
+            addresses = recipients(RECIPIENT)
+            sent = deliver(addresses, build_email(results, now, mode=='test'))
+            data['mail'] = dict(state='failed' if sent['failed'] else 'accepted', **sent)
+        except Exception:
+            data['mail'] = dict(state='failed')
+    with open('ssl-report.json','w',encoding='utf-8') as f:
+        json.dump(data,f,ensure_ascii=False,default=lambda dt:dt.isoformat())
+    print('Checked',len(results),'Mail:',data['mail'])
+    return 1 if data['mail']['state']=='failed' else 0
 
-    print(
-        "检查时间（北京时间）：",
-        now.astimezone(BEIJING).isoformat()
-    )
 
-    for x in results:
-        print(
-            f"{x['host']} | expiry={x['expiry']} | "
-            f"days={x['days']} | expired={x['expired']} | "
-            f"errors={x['errors']}"
-        )
-
-    # 每次定时运行都发送报告。
-    # 展示所有未过期证书；已过期证书不展示。
-    send_email(results, now)
-    print(f"报告已发送至 {RECIPIENT}")
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except Exception as exc:
-        print(
-            f"监控程序执行失败：{type(exc).__name__}: {exc}",
-            file=sys.stderr
-        )
-        sys.exit(1)
+if __name__ == '__main__':
+    sys.exit(main())
