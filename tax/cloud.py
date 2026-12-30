@@ -30,6 +30,7 @@ def rendered(url):
             return doc
         except Exception:return ''
 
+contexts={}
 rawhits={}
 failures={}
 def fetch(task):
@@ -62,6 +63,15 @@ def fetch(task):
         if len(re.sub(r'(?is)<(script|style).*?</\1>|<[^>]*>','',raw).strip())<250 and '<script' in raw.lower():
             raw=rendered(url) or raw
         raw=re.sub(r'(?is)<(script|style|nav|footer|noscript|svg)\b.*?</\1>',' ',raw)
+        for table in re.findall(r'(?is)<table\b[^>]*>(.*?)</table>',raw):
+            rows=[]
+            for tr in re.findall(r'(?is)<tr\b[^>]*>(.*?)</tr>',table):
+                cells=[' '.join(html.unescape(re.sub('<[^>]+>',' ',cell)).split()) for cell in re.findall(r'(?is)<t[dh]\b[^>]*>(.*?)</t[dh]>',tr)]
+                if cells:rows.append(cells)
+            if not rows:continue
+            for row in rows[1:]:
+                for cell in row:
+                    if cell and re.search(r'\$|%',cell):contexts.setdefault((task,digest(cell.lower())),[]).append([rows[0],row])
         raw=re.sub(r'(?i)</(?:p|tr|li|h[1-6]|div|article|section)>|<br[^>]*>', '\n',raw)
         lines=[' '.join(html.unescape(x).split()) for x in re.sub('<[^>]{1,1500}>',' ',raw).splitlines()]
         if sum(map(len,lines))<250 or re.search('unusual activity blocked|request blocked|access denied|just a moment|request rejected|verify you are human|page not found|enable javascript to continue',' '.join(lines)[:1200],re.I):failures[task]='short' if sum(map(len,lines))<250 else 'blocked';return
@@ -114,7 +124,11 @@ def corroborate(results,old,tasks,rawhits):
             elif key:
                 peers=[dict(url=u,text=t) for u,t in bykey[st,k,key] if urlsplit(u).hostname.removeprefix('www.')!=urlsplit(url).hostname.removeprefix('www.')]
                 status='双来源一致' if peers else '缺少独立官方佐证'
-            records.append(dict(state=st,category=cats[k],url=url,text=line,hash=h,status=status,corroboration=peers))
+            context=contexts.get((task,h),[])
+            parallel=any(len(head)==len(row) and re.search('online',' '.join(head),re.I) and re.search('mail|in.person',' '.join(head),re.I) and not re.search(r'20\d\d|effective|before|after|new rate|prior',' '.join(head+row),re.I) for head,row in context)
+            if parallel and not key:status='同表不同办理渠道，非新旧标准'
+            records.append(dict(state=st,category=cats[k],url=url,text=line,hash=h,status=status,corroboration=peers,table=context[:3]))
+            if parallel and not key:continue
             if not peers:pending.append([tasks.index(task),h]);continue
             if (st,k,key) not in done:
                 approved.append([st,cats[k],line,url,peers[0]['url']])
@@ -228,6 +242,15 @@ def deliver():
     if missing:
         gap='未能读取的类别（网络错误、页面失效或访问限制）：'+'、'.join(missing)
         content+='<p>'+esc(gap)+'</p>';body+=gap
+    extra_links=0
+    if preview and json.loads(E['PREVIEWCFG']).get('notes'):
+        checks=json.loads(E['PREVIEWCFG']).get('notes',[])
+        content+='<h3>专项核对（非新增调价）</h3>'
+        body+='\n专项核对（非新增调价）\n'
+        for name,desc,link in checks:
+            content+='<p><b>'+esc(name)+'</b><br>'+esc(desc)+' <a href="'+esc(link)+'">官方依据</a></p>'
+            body+=name+' '+desc+' '+link+'\n'
+            extra_links+=1
     cfg=json.loads(E['PREVIEWCFG' if preview else 'MAILCFG'])
     if preview:
         import time
@@ -250,7 +273,7 @@ def deliver():
             from email.policy import default
             parsed=BytesParser(policy=default).parsebytes(m.as_bytes())
             rich=parsed.get_body(('html',)).get_content()
-            if str(parsed['To'])!=cfg['to'][0] or parsed['Cc'] or parsed['Bcc'] or note not in rich or title not in rich or rich.count('<a href=')!=2*min(len(changes),80) or (missing and gap not in rich) or not parsed.get_body(('plain',)):raise ValueError('preview validation')
+            if str(parsed['To'])!=cfg['to'][0] or parsed['Cc'] or parsed['Bcc'] or note not in rich or title not in rich or rich.count('<a href=')!=extra_links+2*min(len(changes),80) or (missing and gap not in rich) or not parsed.get_body(('plain',)):raise ValueError('preview validation')
             print('MIME checked: HTML + text, recipients=1 cc=0, rows=',min(len(changes),80))
             if s.send_message(m,from_addr=sender,to_addrs=cfg['to']):raise ValueError('delivery')
             print('Preview SMTP accepted')
