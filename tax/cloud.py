@@ -17,6 +17,19 @@ if live and prev.get('sent')==today:
 if not live and E['GITHUB_EVENT_NAME']=='schedule': sys.exit()
 cats=['企业税','登记规费','雇主税']
 import subprocess, time, collections
+import tempfile,shutil,threading
+browser_slots=threading.BoundedSemaphore(3)
+def rendered(url):
+    chrome=shutil.which('google-chrome')
+    if not chrome:return ''
+    with browser_slots,tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        try:
+            r=subprocess.run([chrome,'--headless','--disable-gpu','--disable-extensions','--no-first-run','--user-data-dir='+tmp,'--virtual-time-budget=7500','--dump-dom',url],timeout=30,capture_output=True)
+            doc=r.stdout.decode('utf8','replace')
+            if r.returncode or len(doc)>12000000 or re.search('chrome-error:|ERR_CERT|privacy error|security-error|This site can.t be reached|NET::ERR_|captcha challenge|ERR_CONNECTION|ERR_NAME',doc,re.I):return ''
+            return doc
+        except Exception:return ''
+
 failures={}
 def fetch(task):
     st,k,url=task
@@ -37,10 +50,16 @@ def fetch(task):
             break
         except Exception as err:
             reason=str(getattr(err,'code',type(getattr(err,'reason',err)).__name__))
+            if reason=='SSLCertVerificationError':
+                print('TLS verification',url.split('/')[2],getattr(getattr(err,'reason',err),'verify_code',0))
+                raw=rendered(url)
+                if raw:break
             if attempt or reason not in ('TimeoutError','ConnectionResetError','502','503','504','408','RemoteDisconnected','gaierror'):
                 failures[task]=reason;return
             time.sleep(3)
     try:
+        if len(re.sub(r'(?is)<(script|style).*?</\1>|<[^>]*>','',raw).strip())<250 and '<script' in raw.lower():
+            raw=rendered(url) or raw
         raw=re.sub(r'(?is)<(script|style|nav|footer|noscript|svg)\b.*?</\1>',' ',raw)
         raw=re.sub(r'(?i)</(?:p|tr|li|h[1-6]|div|article|section)>|<br[^>]*>', '\n',raw)
         lines=[' '.join(html.unescape(x).split()) for x in re.sub('<[^>]{1,1500}>',' ',raw).splitlines()]
@@ -92,6 +111,7 @@ def scan():
                         pending.append([tasks.index((st,k,url)),h]);continue
                     changes.append([st,cats[k],line,url])
             if set(old[ident])-set(pages[ident]) and not (set(pages[ident])-set(old[ident])):pending.append([tasks.index((st,k,url)),'removed'])
+    print('IL readable',[(i,len(pages.get(digest(t[2]),[]))) for i,t in enumerate(tasks) if t[:2]==('IL',1) and t not in failures])
     missing=[s+' '+cats[k] for s in src for k in range(3) if (s,k) not in good]
     print('Review count',len(pending))
     print('Original pages',sum(t not in failures for t in tasks[:orig]),'of',orig,'Errors',dict(collections.Counter(failures.values())))
