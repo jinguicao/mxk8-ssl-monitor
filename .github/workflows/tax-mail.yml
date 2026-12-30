@@ -56,6 +56,7 @@ jobs:
                   m['Date']=formatdate(localtime=True)
                   m['Message-ID']=make_msgid(domain=sender.split('@')[1])
                   m.set_content(p['body'],cte='base64')
+                  if p.get('html'): m.add_alternative(p['html'],subtype='html',cte='base64')
                   if s.send_message(m,from_addr=sender,to_addrs=p['to']+p['cc']): raise ValueError()
                   print('All recipients accepted')
           except Exception as ex:
