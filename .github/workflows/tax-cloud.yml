@@ -5,6 +5,9 @@ on:
     - cron: '37 2 * * *'
   workflow_dispatch:
     inputs:
+      diagnostic:
+        type: boolean
+        default: false
       preview:
         type: boolean
         default: false
@@ -25,8 +28,11 @@ jobs:
           persist-credentials: false
           ref: main
       - name: Compare public sources
+        env:
+          DIAG: ${{ inputs.diagnostic }}
         run: python3 tax/cloud.py scan
       - name: Validate channel and deliver
+        if: inputs.diagnostic != true
         env:
           TOKEN: ${{ github.token }}
           PREVIEW: ${{ inputs.preview }}

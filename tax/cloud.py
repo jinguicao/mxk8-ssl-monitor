@@ -16,23 +16,24 @@ if live and prev.get('sent')==today:
     sys.exit()
 if not live and E['GITHUB_EVENT_NAME']=='schedule': sys.exit()
 cats=['企业税','登记规费','雇主税']
+failures={}
 def fetch(task):
     st,k,url=task
     try:
         with urlopen(Request(url,headers={'User-Agent':'MXK8 public state notice monitor/1.0'}),timeout=12) as r:
-            if not r.url.startswith('https://') or 'html' not in r.headers.get_content_type():return
+            if not r.url.startswith('https://') or 'html' not in r.headers.get_content_type():failures[task]=r.headers.get_content_type();return
             raw=r.read(2500000).decode('utf8','ignore')
         raw=re.sub(r'(?is)<(script|style|nav|footer|noscript|svg)\b.*?</\1>',' ',raw)
         raw=re.sub(r'(?i)</(?:p|tr|li|h[1-6]|div|article|section)>|<br[^>]*>', '\n',raw)
         lines=[' '.join(html.unescape(x).split()) for x in re.sub('<[^>]{1,1500}>',' ',raw).splitlines()]
-        if sum(map(len,lines))<250 or re.search('access denied|just a moment|request rejected|verify you are human|page not found|enable javascript to continue',' '.join(lines)[:1200],re.I):return
+        if sum(map(len,lines))<250 or re.search('access denied|just a moment|request rejected|verify you are human|page not found|enable javascript to continue',' '.join(lines)[:1200],re.I):failures[task]='short' if sum(map(len,lines))<250 else 'blocked';return
         hits={}
         for line in lines:
             if len(line)>1100 or not re.search(r'tax|wage base|filing|annual report|fee|withholding|contribution|franchise|premium',line,re.I): continue
             if not re.search(r'\$\s*\d|\d\s*%|effective|increas|decreas|new rate|chang|reduc|adjust|202[7-9]|203\d',line,re.I): continue
             hits[digest(line.lower())]=line[:360]
         return (st,k,url,list(hits.items())[:180])
-    except Exception:return
+    except Exception as err:failures[task]=str(getattr(err,'code',type(err).__name__));return
 def scan():
     src=read('tax/sources.json')
     assert len(src)==50 and all(len(g)==3 and all(g) for g in src.values())
@@ -52,6 +53,10 @@ def scan():
     missing=[s+' '+cats[k] for s in src for k in range(3) if (s,k) not in good]
     print('Pages',count,'of',len(tasks),'category gaps',len(missing),'signals',len(changes))
     print('Gaps:',','.join(missing))
+    if E['GITHUB_EVENT_NAME']=='workflow_dispatch':
+        print('CHECKFAIL',json.dumps({i:failures[t] for i,t in enumerate(tasks) if t in failures},separators=(',',':')))
+        print('CHECKDIFF',json.dumps([[tasks.index((st,cats.index(cat),url)),digest(line.lower())] for st,cat,line,url in changes]))
+        sys.exit(0) if E.get('DIAG')=='true' else None
     Path('packet.json').write_text(json.dumps(dict(pages=pages,missing=missing,changes=changes,count=count,total=len(tasks))))
 def publish(state):
     path='https://api.github.com/repos/'+E['GITHUB_REPOSITORY']+'/contents/'+statefile
