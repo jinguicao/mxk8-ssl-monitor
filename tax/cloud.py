@@ -32,6 +32,7 @@ def rendered(url):
 
 contexts={}
 rawhits={}
+texts={}
 failures={}
 def fetch(task):
     st,k,url=task
@@ -75,6 +76,7 @@ def fetch(task):
         raw=re.sub(r'(?i)</(?:p|tr|li|h[1-6]|div|article|section)>|<br[^>]*>', '\n',raw)
         lines=[' '.join(html.unescape(x).split()) for x in re.sub('<[^>]{1,1500}>',' ',raw).splitlines()]
         if sum(map(len,lines))<250 or re.search('unusual activity blocked|request blocked|access denied|just a moment|request rejected|verify you are human|page not found|enable javascript to continue',' '.join(lines)[:1200],re.I):failures[task]='short' if sum(map(len,lines))<250 else 'blocked';return
+        texts[task]=" ".join(lines)
         hits={}
         for line in lines:
             if len(line)>1100 or not re.search(r'tax|wage base|filing|annual report|fee|withholding|contribution|franchise|premium',line,re.I): continue
@@ -168,6 +170,13 @@ def scan():
         for link in links:
             task=(code[:2],int(code[2]),link)
             if task not in tasks:tasks.append(task)
+    routes=read('tax/routes.json')
+    assert len(routes)==105
+    for index,route in routes.items():
+        st,k,origin=tasks[int(index)]
+        for u in route['urls']:
+            assert u.startswith('https://')
+            if (st,k,u) not in tasks:tasks.append((st,k,u))
     old=prev.get('pages',{}); pages=old.copy();changes=[];good=set();seen=set();count=0
     import unicodedata
     def norm(x):return ' '.join(unicodedata.normalize('NFKC',x).lower().split())
@@ -191,7 +200,22 @@ def scan():
             pages[ident]=[h for h,_ in hits]
             results[st,k,url]=hits
     records,changes,pending=corroborate(results,old,tasks,rawhits)
-    evidence=dict(day=today,run=E['GITHUB_RUN_ID'],time=datetime.datetime.now(datetime.timezone.utc).isoformat(),records=records,sources=[dict(index=i,state=t[0],category=cats[t[1]],url=t[2],error=failures.get(t),hits=rawhits.get(t,[])) for i,t in enumerate(tasks)])
+    fallback=[]
+    for index,route in routes.items():
+        task=tasks[int(index)]
+        st,k,origin=task
+        candidates=[]
+        for u in route['urls']:
+            other=(st,k,u)
+            if other not in results or u==origin:continue
+            body=texts[other]
+            match=re.search(route['terms'],body,re.I)
+            if not match:continue
+            candidates.append(dict(url=u,excerpt=body[max(0,match.start()-70):match.end()+140],index=tasks.index(other)))
+        fallback.append(dict(index=int(index),state=st,topic=route['topic'],source=origin,error=failures.get(task),candidates=candidates))
+    stats=[sum(not x['error'] for x in fallback),sum(bool(x['error'] and x['candidates']) for x in fallback),sum(bool(x['error'] and not x['candidates']) for x in fallback)]
+    print('Fallback stats',stats,'unmatched',[x['index'] for x in fallback if x['error'] and not x['candidates']])
+    evidence=dict(fallback=fallback,day=today,run=E['GITHUB_RUN_ID'],time=datetime.datetime.now(datetime.timezone.utc).isoformat(),records=records,sources=[dict(index=i,state=t[0],category=cats[t[1]],url=t[2],error=failures.get(t),hits=rawhits.get(t,[])) for i,t in enumerate(tasks)])
     Path('evidence.json').write_text(json.dumps(evidence,ensure_ascii=False))
     print('Evidence rows',len(records))
     print('IL readable',[(i,len(pages.get(digest(t[2]),[]))) for i,t in enumerate(tasks) if t[:2]==('IL',1) and t not in failures])
@@ -205,7 +229,7 @@ def scan():
         print('CHECKFAIL',json.dumps({i:failures[t] for i,t in enumerate(tasks) if t in failures},separators=(',',':')))
         print('CHECKDIFF',json.dumps([[tasks.index((st,cats.index(cat),url)),digest(line.lower())] for st,cat,line,url,peer in changes]))
         sys.exit(0) if E.get('DIAG')=='true' else None
-    Path('packet.json').write_text(json.dumps(dict(pages=pages,review=pending,missing=missing,changes=changes,count=count,total=len(tasks),errors={i:failures[t] for i,t in enumerate(tasks) if t in failures},references=[[tasks.index((st,cats.index(cat),url)),digest(line.lower())] for st,cat,line,url,peer in changes])))
+    Path('packet.json').write_text(json.dumps(dict(routeStats=stats,pages=pages,review=pending,missing=missing,changes=changes,count=count,total=len(tasks),errors={i:failures[t] for i,t in enumerate(tasks) if t in failures},references=[[tasks.index((st,cats.index(cat),url)),digest(line.lower())] for st,cat,line,url,peer in changes])))
 def publish(state):
     path='https://api.github.com/repos/'+E['GITHUB_REPOSITORY']+'/contents/'+statefile
     hdr={'Authorization':'Bearer '+E['TOKEN'],'Content-Type':'application/json'}
@@ -243,6 +267,11 @@ def deliver():
         gap='未能读取的类别（网络错误、页面失效或访问限制）：'+'、'.join(missing)
         content+='<p>'+esc(gap)+'</p>';body+=gap
     extra_links=0
+    if preview and data.get('routeStats'):
+        direct,related,unresolved=data['routeStats']
+        info=f'上次失败的 105 个网址中，原址本轮可读 {direct} 个，找到可读且正文匹配主题的其他官方入口 {related} 个，其余 {unresolved} 个仍待补充。备用入口仅提供相关信息，未必包含原网页的全部内容。'
+        content+='<h3>来源复测</h3><p>'+info+'</p>'
+        body+='\n'+info+'\n'
     if preview and json.loads(E['PREVIEWCFG']).get('notes'):
         checks=json.loads(E['PREVIEWCFG']).get('notes',[])
         content+='<h3>专项核对（非新增调价）</h3>'
