@@ -16,13 +16,31 @@ if live and prev.get('sent')==today:
     sys.exit()
 if not live and E['GITHUB_EVENT_NAME']=='schedule': sys.exit()
 cats=['企业税','登记规费','雇主税']
+import subprocess, time, collections
 failures={}
 def fetch(task):
     st,k,url=task
+    for attempt in range(2):
+        try:
+            with urlopen(Request(url,headers={'User-Agent':'MXK8 public state notice monitor/1.0'}),timeout=18) as r:
+                if not r.url.startswith('https://'):failures[task]='insecure';return
+                typ=r.headers.get_content_type()
+                data=r.read(12000001)
+                if len(data)>12000000:failures[task]='oversize';return
+                if data.startswith(b'%PDF-'):
+                    pdf=subprocess.run(['pdftotext','-f','1','-l','180','-layout','-','-'],input=data,capture_output=True,timeout=20)
+                    if pdf.returncode:failures[task]='pdf';return
+                    raw=pdf.stdout.decode('utf8','ignore')
+                elif 'html' in typ:
+                    raw=data.decode(r.headers.get_content_charset() or 'utf-8','replace')
+                else:failures[task]=typ;return
+            break
+        except Exception as err:
+            reason=str(getattr(err,'code',type(getattr(err,'reason',err)).__name__))
+            if attempt or reason not in ('TimeoutError','ConnectionResetError','502','503','504','408','RemoteDisconnected','gaierror'):
+                failures[task]=reason;return
+            time.sleep(3)
     try:
-        with urlopen(Request(url,headers={'User-Agent':'MXK8 public state notice monitor/1.0'}),timeout=12) as r:
-            if not r.url.startswith('https://') or 'html' not in r.headers.get_content_type():failures[task]=r.headers.get_content_type();return
-            raw=r.read(2500000).decode('utf8','ignore')
         raw=re.sub(r'(?is)<(script|style|nav|footer|noscript|svg)\b.*?</\1>',' ',raw)
         raw=re.sub(r'(?i)</(?:p|tr|li|h[1-6]|div|article|section)>|<br[^>]*>', '\n',raw)
         lines=[' '.join(html.unescape(x).split()) for x in re.sub('<[^>]{1,1500}>',' ',raw).splitlines()]
@@ -38,6 +56,11 @@ def scan():
     src=read('tax/sources.json')
     assert len(src)==50 and all(len(g)==3 and all(g) for g in src.values())
     tasks=[(st,k,u) for st,g in src.items() for k,a in enumerate(g) for u in a]
+    orig=len(tasks)
+    for code,links in read('tax/additional.json').items():
+        for link in links:
+            task=(code[:2],int(code[2]),link)
+            if task not in tasks:tasks.append(task)
     old=prev.get('pages',{}); pages=old.copy();changes=[];good=set();seen=set();count=0
     with ThreadPoolExecutor(16) as pool:
         for res in pool.map(fetch,tasks):
@@ -51,13 +74,14 @@ def scan():
                     seen.add((st,h));changes.append([st,cats[k],line,url])
             if set(old[ident])-set(pages[ident]) and not (set(pages[ident])-set(old[ident])):changes.append([st,cats[k],'原有税费条目已移除或页面结构发生变化',url])
     missing=[s+' '+cats[k] for s in src for k in range(3) if (s,k) not in good]
+    print('Original pages',sum(t not in failures for t in tasks[:orig]),'of',orig,'Errors',dict(collections.Counter(failures.values())))
     print('Pages',count,'of',len(tasks),'category gaps',len(missing),'signals',len(changes))
     print('Gaps:',','.join(missing))
     if E['GITHUB_EVENT_NAME']=='workflow_dispatch':
         print('CHECKFAIL',json.dumps({i:failures[t] for i,t in enumerate(tasks) if t in failures},separators=(',',':')))
         print('CHECKDIFF',json.dumps([[tasks.index((st,cats.index(cat),url)),digest(line.lower())] for st,cat,line,url in changes]))
         sys.exit(0) if E.get('DIAG')=='true' else None
-    Path('packet.json').write_text(json.dumps(dict(pages=pages,missing=missing,changes=changes,count=count,total=len(tasks))))
+    Path('packet.json').write_text(json.dumps(dict(pages=pages,missing=missing,changes=changes,count=count,total=len(tasks),errors={i:failures[t] for i,t in enumerate(tasks) if t in failures},references=[[tasks.index((st,cats.index(cat),url)),digest(line.lower())] for st,cat,line,url in changes])))
 def publish(state):
     path='https://api.github.com/repos/'+E['GITHUB_REPOSITORY']+'/contents/'+statefile
     hdr={'Authorization':'Bearer '+E['TOKEN'],'Content-Type':'application/json'}

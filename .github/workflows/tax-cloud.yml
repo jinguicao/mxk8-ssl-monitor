@@ -27,6 +27,8 @@ jobs:
         with:
           persist-credentials: false
           ref: main
+      - name: PDF text support
+        run: command -v pdftotext || (sudo apt-get update -qq && sudo apt-get install -y poppler-utils)
       - name: Compare public sources
         env:
           DIAG: ${{ inputs.diagnostic }}
