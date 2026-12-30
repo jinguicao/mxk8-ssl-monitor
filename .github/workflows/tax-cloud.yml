@@ -33,6 +33,14 @@ jobs:
         env:
           DIAG: ${{ inputs.diagnostic }}
         run: python3 tax/cloud.py scan
+      - name: Seal records before storing
+        if: hashFiles('evidence.json') != ''
+        run: node tax/seal.cjs
+      - name: Store encrypted history
+        if: hashFiles('sealed.json') != ''
+        env:
+          TOKEN: ${{ github.token }}
+        run: python3 tax/cloud.py archive
       - name: Validate channel and deliver
         if: inputs.diagnostic != true
         env:
