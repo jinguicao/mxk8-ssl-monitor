@@ -267,11 +267,29 @@ def deliver():
         gap='未能读取的类别（网络错误、页面失效或访问限制）：'+'、'.join(missing)
         content+='<p>'+esc(gap)+'</p>';body+=gap
     extra_links=0
-    if preview and data.get('routeStats'):
+    if data.get('routeStats'):
         direct,related,unresolved=data['routeStats']
         info=f'上次失败的 105 个网址中，原址本轮可读 {direct} 个，找到可读且正文匹配主题的其他官方入口 {related} 个，其余 {unresolved} 个仍待补充。备用入口仅提供相关信息，未必包含原网页的全部内容。'
         content+='<h3>来源复测</h3><p>'+info+'</p>'
         body+='\n'+info+'\n'
+        if preview:
+            audit=read('evidence.json')['fallback']
+            examples=[];used=set()
+            for x in audit:
+                if x['error'] and x['candidates'] and x['state'] not in used:
+                    used.add(x['state']);examples.append(x)
+            if examples:
+                content+='<table width="100%" cellpadding="7" cellspacing="0"><tr bgcolor="#dceeea"><th>州</th><th>核对主题</th><th>备用官方链接（节选）</th></tr>'
+                for x in examples[:8]:
+                    u=x['candidates'][0]['url']
+                    content+='<tr><td>'+esc(x['state'])+'</td><td>'+esc(x['topic'])+'</td><td><a href="'+esc(u)+'">'+esc(urlsplit(u).hostname)+'</a></td></tr>'
+                    body+=x['state']+' '+x['topic']+' '+u+'\n'
+                    extra_links+=1
+                content+='</table>'
+            unresolved_topics=sorted(set(x['state']+' '+x['topic'] for x in audit if x['error'] and not x['candidates']))
+            if unresolved_topics:
+                remark='仍需补查：'+'、'.join(unresolved_topics)
+                content+='<p>'+esc(remark)+'</p>';body+=remark+'\n'
     if preview and json.loads(E['PREVIEWCFG']).get('notes'):
         checks=json.loads(E['PREVIEWCFG']).get('notes',[])
         content+='<h3>专项核对（非新增调价）</h3>'
