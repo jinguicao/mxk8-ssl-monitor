@@ -18,6 +18,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: main
       - name: Compare public sources
         run: python3 tax/cloud.py scan
       - name: Validate channel and deliver
@@ -30,3 +31,4 @@ jobs:
           PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           SENDER: ${{ secrets.SMTP_FROM }}
         run: python3 tax/cloud.py deliver
+

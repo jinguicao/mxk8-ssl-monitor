@@ -48,7 +48,7 @@ def scan():
             for h,line in hits:
                 if h not in old[ident] and (st,h) not in seen:
                     seen.add((st,h));changes.append([st,cats[k],line,url])
-            if not hits and old[ident]:changes.append([st,cats[k],'原有税费条目已移除或页面结构发生变化',url])
+            if set(old[ident])-set(pages[ident]) and not (set(pages[ident])-set(old[ident])):changes.append([st,cats[k],'原有税费条目已移除或页面结构发生变化',url])
     missing=[s+' '+cats[k] for s in src for k in range(3) if (s,k) not in good]
     print('Pages',count,'of',len(tasks),'category gaps',len(missing),'signals',len(changes))
     print('Gaps:',','.join(missing))
@@ -113,3 +113,4 @@ try:
 except Exception as ex:
     print('::error::'+type(ex).__name__+' '+str(getattr(ex,'code','')))
     sys.exit(1)
+
