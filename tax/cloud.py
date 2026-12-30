@@ -1,0 +1,115 @@
+import sys, os, json, re, hashlib, html, datetime, base64, ssl, smtplib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.request import urlopen,Request
+from email.message import EmailMessage
+from email.utils import parseaddr,formatdate,make_msgid
+E=os.environ
+today=str(datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).date())
+live=E['GITHUB_EVENT_NAME']=='schedule' and today>='2027-01-01'
+def read(path): return json.loads(Path(path).read_text(encoding='utf-8-sig'))
+statefile='tax/status.json'
+prev=read(statefile) if Path(statefile).exists() else {}
+def digest(s): return hashlib.sha256(s.encode()).hexdigest()[:24]
+if live and prev.get('sent')==today:
+    print('Already delivered')
+    sys.exit()
+if not live and E['GITHUB_EVENT_NAME']=='schedule': sys.exit()
+cats=['企业税','登记规费','雇主税']
+def fetch(task):
+    st,k,url=task
+    try:
+        with urlopen(Request(url,headers={'User-Agent':'MXK8 public state notice monitor/1.0'}),timeout=12) as r:
+            if not r.url.startswith('https://') or 'html' not in r.headers.get_content_type():return
+            raw=r.read(2500000).decode('utf8','ignore')
+        raw=re.sub(r'(?is)<(script|style|nav|footer|noscript|svg)\b.*?</\1>',' ',raw)
+        raw=re.sub(r'(?i)</(?:p|tr|li|h[1-6]|div|article|section)>|<br[^>]*>', '\n',raw)
+        lines=[' '.join(html.unescape(x).split()) for x in re.sub('<[^>]{1,1500}>',' ',raw).splitlines()]
+        if sum(map(len,lines))<250 or re.search('access denied|just a moment|request rejected|verify you are human|page not found|enable javascript to continue',' '.join(lines)[:1200],re.I):return
+        hits={}
+        for line in lines:
+            if len(line)>1100 or not re.search(r'tax|wage base|filing|annual report|fee|withholding|contribution|franchise|premium',line,re.I): continue
+            if not re.search(r'\$\s*\d|\d\s*%|effective|increas|decreas|new rate|chang|reduc|adjust|202[7-9]|203\d',line,re.I): continue
+            hits[digest(line.lower())]=line[:360]
+        return (st,k,url,list(hits.items())[:180])
+    except Exception:return
+def scan():
+    src=read('tax/sources.json')
+    assert len(src)==50 and all(len(g)==3 and all(g) for g in src.values())
+    tasks=[(st,k,u) for st,g in src.items() for k,a in enumerate(g) for u in a]
+    old=prev.get('pages',{}); pages=old.copy();changes=[];good=set();seen=set();count=0
+    with ThreadPoolExecutor(16) as pool:
+        for res in pool.map(fetch,tasks):
+            if not res:continue
+            st,k,url,hits=res
+            ident=digest(url); good.add((st,k));count+=1
+            pages[ident]=[h for h,_ in hits]
+            if ident not in old:continue
+            for h,line in hits:
+                if h not in old[ident] and (st,h) not in seen:
+                    seen.add((st,h));changes.append([st,cats[k],line,url])
+            if not hits and old[ident]:changes.append([st,cats[k],'原有税费条目已移除或页面结构发生变化',url])
+    missing=[s+' '+cats[k] for s in src for k in range(3) if (s,k) not in good]
+    print('Pages',count,'of',len(tasks),'category gaps',len(missing),'signals',len(changes))
+    print('Gaps:',','.join(missing))
+    Path('packet.json').write_text(json.dumps(dict(pages=pages,missing=missing,changes=changes,count=count,total=len(tasks))))
+def publish(state):
+    path='https://api.github.com/repos/'+E['GITHUB_REPOSITORY']+'/contents/'+statefile
+    hdr={'Authorization':'Bearer '+E['TOKEN'],'Content-Type':'application/json'}
+    obj={'message':'Update daily public-source fingerprints '+today,'content':base64.b64encode(json.dumps(state,separators=(',',':')).encode()).decode(),'branch':'main'}
+    if Path(statefile).exists():obj['sha']=json.load(urlopen(Request(path,headers=hdr),timeout=25))['sha']
+    with urlopen(Request(path,data=json.dumps(obj).encode(),headers=hdr,method='PUT'),timeout=30) as r:json.load(r)
+def deliver():
+    data=read('packet.json');changes=data.pop('changes'); missing=data['missing']
+    note=f"50 州 · 读取 {data['count']}/{data['total']} 个页面 · {len(changes)} 条待核实线索"
+    if missing:note+=' · 部分来源未完成'
+    if not prev.get('pages'):note+=' · 首次建立基线'
+    title='美国企业税费日报｜'+today
+    intro='对比州政府页面的税费相关文字。页面更新不代表政策已生效，金额和日期以官方原文为准。'
+    body=title+'\n'+note+'\n'+intro+'\n'
+    esc=html.escape
+    content='<div style="max-width:840px;margin:auto;font:15px/1.6 Arial,sans-serif;color:#203841"><div style="background:#103f46;color:white;border-top:5px solid #32b89d;padding:20px">MXK8　/　'+title+'<br>'+note+'</div><p>'+intro+'</p>'
+    if changes:
+        content+='<table width="100%" cellpadding="7" cellspacing="0"><tr bgcolor="#dceeea"><th>州</th><th>项目及原文摘要</th><th>调整前</th><th>调整后</th><th>生效日</th><th>官方链接</th></tr>'
+        for i,(st,cat,line,url) in enumerate(changes[:80]):
+            pair=re.search(r'from\s+(\$?[\d,.]+%?)\s+to\s+(\$?[\d,.]+%?)',line,re.I)
+            a,b=pair.groups() if pair else ('待核','待核')
+            date=re.search(r'effective\s+(?:on\s+)?([A-Z][a-z]+\.?\s+\d{1,2},?\s+20\d\d)',line,re.I)
+            d=date[1] if date else '待核'
+            body+=f'{st} {cat} {line} {url}\n'
+            content+='<tr bgcolor="'+('#f4f8f9' if i%2 else 'white')+'">'+''.join('<td>'+esc(x)+'</td>' for x in (st,cat+' · '+line,a,b,d))+'<td><a href="'+esc(url)+'">原文</a></td></tr>'
+        content+='</table>'
+        if len(changes)>80:
+            content+='<p>更多线索见纯文本版本。</p>'
+            for entry in changes[80:]:body+=' '.join(entry)+'\n'
+    else:
+        content+='<p>可比页面中未发现新增税费文字。</p>'
+    if missing:
+        gap='未能读取的类别（网络错误、页面失效或访问限制）：'+'、'.join(missing)
+        content+='<p>'+esc(gap)+'</p>';body+=gap
+    cfg=json.loads(E['MAILCFG']);user=E['USERNAME'].strip();sender=parseaddr(E['SENDER'] or user)[1]
+    if E['HOST'].strip().lower()!='smtp.qq.com' or sender.lower()!=cfg['expected'] or user.lower() not in (sender.lower(),sender.split('@')[0]):raise ValueError('configuration')
+    m=EmailMessage();m['From']=sender;m['To']=', '.join(cfg['to'])
+    if cfg['cc']:m['Cc']=', '.join(cfg['cc'])
+    m['Subject']=title;m['Date']=formatdate(localtime=True);m['Message-ID']=make_msgid(domain='qq.com')
+    m.set_content(body,cte='base64');m.add_alternative(content+'</div>',subtype='html',cte='base64')
+    port=int(E['PORT'] or 465);ctx=ssl.create_default_context()
+    if port not in (465,587):raise ValueError('port')
+    data.update(day=today,signals=len(changes),sent=prev.get('sent',''),run=E['GITHUB_RUN_ID'])
+    with (smtplib.SMTP_SSL('smtp.qq.com',port,timeout=30,context=ctx) if port==465 else smtplib.SMTP('smtp.qq.com',port,timeout=30)) as s:
+        if port==587:s.starttls(context=ctx)
+        s.login(user,E['PASSWORD'])
+        print('SMTP validated')
+        if live and cfg['to']:
+            if prev.get('attempt')==today:raise ValueError('ambiguous prior delivery')
+            publish(dict(prev,attempt=today))
+            if s.send_message(m,from_addr=sender,to_addrs=cfg['to']+cfg['cc']):raise ValueError('partial delivery')
+            data['sent']=today
+            print('SMTP accepted')
+    if live or not prev.get('pages') or today<'2027-01-01':publish(data)
+try:
+    if sys.argv[1]=='scan':scan()
+    else:deliver()
+except Exception as ex:
+    print('::error::'+type(ex).__name__+' '+str(getattr(ex,'code','')))
+    sys.exit(1)

@@ -1,0 +1,32 @@
+name: State tax daily
+on:
+  schedule:
+    - cron: '0 1 * * *'
+    - cron: '37 2 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: tax-cloud
+  cancel-in-progress: false
+jobs:
+  daily:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare public sources
+        run: python3 tax/cloud.py scan
+      - name: Validate channel and deliver
+        env:
+          TOKEN: ${{ github.token }}
+          MAILCFG: ${{ secrets.TAX_DAILY_CONFIG }}
+          HOST: ${{ secrets.SMTP_HOST }}
+          PORT: ${{ secrets.SMTP_PORT }}
+          USERNAME: ${{ secrets.SMTP_USER }}
+          PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          SENDER: ${{ secrets.SMTP_FROM }}
+        run: python3 tax/cloud.py deliver
