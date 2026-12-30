@@ -32,7 +32,7 @@ def fetch(task):
                     if pdf.returncode:failures[task]='pdf';return
                     raw=pdf.stdout.decode('utf8','ignore')
                 elif 'html' in typ:
-                    raw=data.decode(r.headers.get_content_charset() or 'utf-8','replace')
+                    raw=data.decode('utf-8','ignore')
                 else:failures[task]=typ;return
             break
         except Exception as err:
@@ -44,7 +44,7 @@ def fetch(task):
         raw=re.sub(r'(?is)<(script|style|nav|footer|noscript|svg)\b.*?</\1>',' ',raw)
         raw=re.sub(r'(?i)</(?:p|tr|li|h[1-6]|div|article|section)>|<br[^>]*>', '\n',raw)
         lines=[' '.join(html.unescape(x).split()) for x in re.sub('<[^>]{1,1500}>',' ',raw).splitlines()]
-        if sum(map(len,lines))<250 or re.search('access denied|just a moment|request rejected|verify you are human|page not found|enable javascript to continue',' '.join(lines)[:1200],re.I):failures[task]='short' if sum(map(len,lines))<250 else 'blocked';return
+        if sum(map(len,lines))<250 or re.search('unusual activity blocked|request blocked|access denied|just a moment|request rejected|verify you are human|page not found|enable javascript to continue',' '.join(lines)[:1200],re.I):failures[task]='short' if sum(map(len,lines))<250 else 'blocked';return
         hits={}
         for line in lines:
             if len(line)>1100 or not re.search(r'tax|wage base|filing|annual report|fee|withholding|contribution|franchise|premium',line,re.I): continue
@@ -62,8 +62,22 @@ def scan():
             task=(code[:2],int(code[2]),link)
             if task not in tasks:tasks.append(task)
     old=prev.get('pages',{}); pages=old.copy();changes=[];good=set();seen=set();count=0
+    import unicodedata
+    def norm(x):return ' '.join(unicodedata.normalize('NFKC',x).lower().split())
+    def verify(task):
+        first=fetch(task)
+        if not first:return
+        st,k,url,hits=first
+        prior=old.get(digest(url))
+        if prior is None or set(prior)=={h for h,_ in hits}:return first
+        time.sleep(2)
+        second=fetch(task)
+        if not second or {norm(x) for _,x in second[3]}!={norm(x) for _,x in hits}:
+            failures[task]='unstable';return
+        return first
+    pending=[]
     with ThreadPoolExecutor(16) as pool:
-        for res in pool.map(fetch,tasks):
+        for res in pool.map(verify,tasks):
             if not res:continue
             st,k,url,hits=res
             ident=digest(url); good.add((st,k));count+=1
@@ -71,17 +85,24 @@ def scan():
             if ident not in old:continue
             for h,line in hits:
                 if h not in old[ident] and (st,h) not in seen:
-                    seen.add((st,h));changes.append([st,cats[k],line,url])
-            if set(old[ident])-set(pages[ident]) and not (set(pages[ident])-set(old[ident])):changes.append([st,cats[k],'原有税费条目已移除或页面结构发生变化',url])
+                    seen.add((st,h))
+                    paired=re.search(r'from\s+(?:\$[\d,.]+|[\d,.]+%)\s+to\s+(?:\$[\d,.]+|[\d,.]+%)',line,re.I)
+                    dated=re.search(r'effective\s+(?:on\s+)?[A-Z][a-z]+\.?\s+\d{1,2},?\s+20\d\d',line,re.I)
+                    if not paired or not dated or re.search(r'propos|pending|would|if approved|draft|bill may|could',line,re.I):
+                        pending.append([tasks.index((st,k,url)),h]);continue
+                    changes.append([st,cats[k],line,url])
+            if set(old[ident])-set(pages[ident]) and not (set(pages[ident])-set(old[ident])):pending.append([tasks.index((st,k,url)),'removed'])
     missing=[s+' '+cats[k] for s in src for k in range(3) if (s,k) not in good]
+    print('Review count',len(pending))
     print('Original pages',sum(t not in failures for t in tasks[:orig]),'of',orig,'Errors',dict(collections.Counter(failures.values())))
     print('Pages',count,'of',len(tasks),'category gaps',len(missing),'signals',len(changes))
     print('Gaps:',','.join(missing))
     if E['GITHUB_EVENT_NAME']=='workflow_dispatch':
+        print('PENDING',json.dumps(pending[:40]))
         print('CHECKFAIL',json.dumps({i:failures[t] for i,t in enumerate(tasks) if t in failures},separators=(',',':')))
         print('CHECKDIFF',json.dumps([[tasks.index((st,cats.index(cat),url)),digest(line.lower())] for st,cat,line,url in changes]))
         sys.exit(0) if E.get('DIAG')=='true' else None
-    Path('packet.json').write_text(json.dumps(dict(pages=pages,missing=missing,changes=changes,count=count,total=len(tasks),errors={i:failures[t] for i,t in enumerate(tasks) if t in failures},references=[[tasks.index((st,cats.index(cat),url)),digest(line.lower())] for st,cat,line,url in changes])))
+    Path('packet.json').write_text(json.dumps(dict(pages=pages,review=pending,missing=missing,changes=changes,count=count,total=len(tasks),errors={i:failures[t] for i,t in enumerate(tasks) if t in failures},references=[[tasks.index((st,cats.index(cat),url)),digest(line.lower())] for st,cat,line,url in changes])))
 def publish(state):
     path='https://api.github.com/repos/'+E['GITHUB_REPOSITORY']+'/contents/'+statefile
     hdr={'Authorization':'Bearer '+E['TOKEN'],'Content-Type':'application/json'}
@@ -90,7 +111,8 @@ def publish(state):
     with urlopen(Request(path,data=json.dumps(obj).encode(),headers=hdr,method='PUT'),timeout=30) as r:json.load(r)
 def deliver():
     data=read('packet.json');changes=data.pop('changes'); missing=data['missing']
-    note=f"50 州 · 读取 {data['count']}/{data['total']} 个页面 · {len(changes)} 条待核实线索"
+    note=f"50 州 · 读取 {data['count']}/{data['total']} 个页面 · {len(changes)} 条含日期及新旧标准的线索"
+    if data.get('review'):note+=' · 另有 '+str(len(data['review']))+' 条未核实差异，未列为调整'
     if missing:note+=' · 部分来源未完成'
     if not prev.get('pages'):note+=' · 首次建立基线'
     preview=E['GITHUB_EVENT_NAME']=='workflow_dispatch' and E.get('PREVIEW')=='true'
@@ -113,7 +135,7 @@ def deliver():
             content+='<p>更多线索见纯文本版本。</p>'
             for entry in changes[80:]:body+=' '.join(entry)+'\n'
     else:
-        content+='<p>可比页面中未发现新增税费文字。</p>'
+        content+='<p>本轮没有同时满足复读一致、生效日期与新旧标准齐全的新增记录。</p>'
     if missing:
         gap='未能读取的类别（网络错误、页面失效或访问限制）：'+'、'.join(missing)
         content+='<p>'+esc(gap)+'</p>';body+=gap
