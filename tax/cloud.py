@@ -64,7 +64,8 @@ def deliver():
     note=f"50 州 · 读取 {data['count']}/{data['total']} 个页面 · {len(changes)} 条待核实线索"
     if missing:note+=' · 部分来源未完成'
     if not prev.get('pages'):note+=' · 首次建立基线'
-    title='美国企业税费日报｜'+today
+    preview=E['GITHUB_EVENT_NAME']=='workflow_dispatch' and E.get('PREVIEW')=='true'
+    title=('【云端测试】' if preview else '')+'美国企业税费日报｜'+today
     intro='对比州政府页面的税费相关文字。页面更新不代表政策已生效，金额和日期以官方原文为准。'
     body=title+'\n'+note+'\n'+intro+'\n'
     esc=html.escape
@@ -87,7 +88,11 @@ def deliver():
     if missing:
         gap='未能读取的类别（网络错误、页面失效或访问限制）：'+'、'.join(missing)
         content+='<p>'+esc(gap)+'</p>';body+=gap
-    cfg=json.loads(E['MAILCFG']);user=E['USERNAME'].strip();sender=parseaddr(E['SENDER'] or user)[1]
+    cfg=json.loads(E['PREVIEWCFG' if preview else 'MAILCFG'])
+    if preview:
+        import time
+        if live or E['GITHUB_RUN_ATTEMPT']!='1' or len(cfg['to'])!=1 or cfg['cc'] or time.time()>cfg['until']:raise ValueError('invalid preview')
+    user=E['USERNAME'].strip();sender=parseaddr(E['SENDER'] or user)[1]
     if E['HOST'].strip().lower()!='smtp.qq.com' or sender.lower()!=cfg['expected'] or user.lower() not in (sender.lower(),sender.split('@')[0]):raise ValueError('configuration')
     m=EmailMessage();m['From']=sender;m['To']=', '.join(cfg['to'])
     if cfg['cc']:m['Cc']=', '.join(cfg['cc'])
@@ -100,6 +105,16 @@ def deliver():
         if port==587:s.starttls(context=ctx)
         s.login(user,E['PASSWORD'])
         print('SMTP validated')
+        if preview:
+            from email.parser import BytesParser
+            from email.policy import default
+            parsed=BytesParser(policy=default).parsebytes(m.as_bytes())
+            rich=parsed.get_body(('html',)).get_content()
+            if str(parsed['To'])!=cfg['to'][0] or parsed['Cc'] or parsed['Bcc'] or note not in rich or title not in rich or rich.count('<a href=')!=min(len(changes),80) or (missing and gap not in rich) or not parsed.get_body(('plain',)):raise ValueError('preview validation')
+            print('MIME checked: HTML + text, recipients=1 cc=0, rows=',min(len(changes),80))
+            if s.send_message(m,from_addr=sender,to_addrs=cfg['to']):raise ValueError('delivery')
+            print('Preview SMTP accepted')
+            return
         if live and cfg['to']:
             if prev.get('attempt')==today:raise ValueError('ambiguous prior delivery')
             publish(dict(prev,attempt=today))

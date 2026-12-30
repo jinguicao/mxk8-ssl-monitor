@@ -4,6 +4,11 @@ on:
     - cron: '0 1 * * *'
     - cron: '37 2 * * *'
   workflow_dispatch:
+    inputs:
+      preview:
+        type: boolean
+        default: false
+        description: Send one isolated preview using a temporary recipient
 permissions:
   contents: write
 concurrency:
@@ -24,6 +29,8 @@ jobs:
       - name: Validate channel and deliver
         env:
           TOKEN: ${{ github.token }}
+          PREVIEW: ${{ inputs.preview }}
+          PREVIEWCFG: ${{ secrets.TAX_ONCE_CFG }}
           MAILCFG: ${{ secrets.TAX_DAILY_CONFIG }}
           HOST: ${{ secrets.SMTP_HOST }}
           PORT: ${{ secrets.SMTP_PORT }}
